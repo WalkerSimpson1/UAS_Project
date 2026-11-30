@@ -4,7 +4,7 @@ Three layers, each pointing to the next: the **dashboard** (what changed this we
 
 The pipeline fills in facts and an AI first draft (`analyses.ai_*`). You write the analysis, publish it on Substack, and paste the URL into `analyses.substack_url` (and `tracks.substack_url` for track pages). The dashboard then links to your page instead of the source.
 
-## Track page (Substack page, updated as policies move)
+## Track page (superseded by theme pages: see `docs/substack_theme_template.docx`, P32)
 
 1. **The question.** One or two sentences: what this track decides and for whom. (*"Who may detect and take down drones, and with what liability?"*)
 2. **Where things stand.** Three to five bullets, newest first, each with a date and a link to a policy page.

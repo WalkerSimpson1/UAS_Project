@@ -150,10 +150,22 @@ class Sync:
                 " FROM regulatory_documents ORDER BY publication_date NULLS LAST, id"):
             d = dict(zip(("id", "source", "num", "fr_num", "title", "abstract", "type", "agencies", "docket_id",
                           "docket_ids", "rin", "pub", "close", "first_seen", "raw"), row))
-            if d["source"] == "federal_register" and not is_relevant(d["title"], d["abstract"], d["agencies"]):
+            if d["source"] == "federal_register" and not is_relevant(d["title"], d["abstract"], d["agencies"], d["raw"]):
                 continue
             docs[d["id"]] = d
         fr_by_num = {d["num"]: i for i, d in docs.items() if d["source"] == "federal_register"}
+
+        # A document that was linked but no longer passes is_relevant (a tightened rule, P34) is unlinked,
+        # with its events. The document row itself stays in regulatory_documents.
+        stale = [i for (i,) in self.conn.execute(
+            "SELECT s.source_id FROM policy_sources s JOIN regulatory_documents d ON d.id = s.source_id"
+            " WHERE s.source_table = 'regulatory_documents' AND d.source = 'federal_register'") if i not in docs]
+        if stale:
+            self.conn.execute("DELETE FROM policy_events WHERE source_table = 'regulatory_documents'"
+                              " AND source_id = ANY(%s)", (stale,))
+            self.conn.execute("DELETE FROM policy_sources WHERE source_table = 'regulatory_documents'"
+                              " AND source_id = ANY(%s)", (stale,))
+            self.stats["documents_unlinked"] += len(stale)
         rg_doc_ids = {d["id"] for d in docs.values() if d["source"] == "regulations_gov"}
 
         # Group: shared docket, RIN, or an rg document pointing at an FR document.
@@ -177,6 +189,10 @@ class Sync:
             keys += [f"series:{key}" for rx, key, _ in SERIES if rx.match(d["title"] or "")]
             if d["fr_num"] and d["fr_num"] in fr_by_num:
                 union(i, fr_by_num[d["fr_num"]])
+            # A Section 232 proclamation joins the investigation it closes (P34).
+            fu = ((d["raw"] or {}).get("_uas_tracker") or {}).get("follow_up_of")
+            if fu and fu in fr_by_num:
+                union(i, fr_by_num[fu])
             for k in keys:
                 if k in first_with:
                     union(i, first_with[k])

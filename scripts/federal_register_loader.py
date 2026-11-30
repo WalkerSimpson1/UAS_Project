@@ -40,8 +40,12 @@ RELEVANT_RE = re.compile(
 FIELDS = [
     "document_number", "title", "abstract", "type", "publication_date", "effective_on",
     "agencies", "agency_names", "docket_ids", "regulation_id_numbers", "cfr_references",
-    "comments_close_on", "significant", "html_url", "pdf_url", "json_url",
+    "comments_close_on", "significant", "html_url", "pdf_url", "json_url", "raw_text_url",
 ]
+# Our own notes go inside a document's raw JSON under this key (P34); everything else there is the API's.
+TAG = "_uas_tracker"
+ARMS_SALE_RE = re.compile(r"^Arms Sales Notification$", re.IGNORECASE)
+INVESTIGATION_RE = re.compile(r"Section 232 National Security Investigation of Imports of\s+(\w+)", re.IGNORECASE)
 
 
 class ApiError(Exception):
@@ -61,12 +65,74 @@ DEFENSE_AGENCY_RE = re.compile(
     r"|Trade Representative, Office of United States)$", re.IGNORECASE)
 
 
-def is_relevant(title: str | None, abstract: str | None, agencies=None) -> bool:
+def notes(raw) -> dict:
+    return (raw or {}).get(TAG) or {}
+
+
+def is_relevant(title: str | None, abstract: str | None, agencies=None, raw=None) -> bool:
     if NOISE_RE.search(title or ""):
+        return False
+    n = notes(raw)
+    if n.get("follow_up_of"):
+        return True
+    if ARMS_SALE_RE.match(title or "") and n.get("drone_in_sale") is False:
         return False
     if RELEVANT_RE.search(f"{title or ''} {abstract or ''}"):
         return True
     return any(DEFENSE_AGENCY_RE.match(a or "") for a in agencies or [])
+
+
+def drone_in_sale(text: str) -> bool:
+    """Arms sales notices end with a "Sensitivity of Technology" annex describing each weapon, which
+    often lists drones as targets (a Hellfire "against ... unmanned aircraft systems"). Only the text
+    before the last such heading, the items actually sold, counts (P34). The heading also appears
+    early, in the notice's list of parts, hence the last one."""
+    i = text.lower().rfind("sensitivity of technology")
+    return bool(RELEVANT_RE.search(text[:i] if i > 0 else text))
+
+
+def fetch_text(session, store, run_date, doc) -> tuple[str, str]:
+    """A document's full text, saved raw first. Returns (plain text, raw file path)."""
+    for attempt in range(5):
+        time.sleep(0.5)
+        resp = session.get(doc["raw_text_url"], timeout=120)
+        if resp.status_code != 429 and resp.status_code < 500:
+            break
+        time.sleep(2 ** attempt * 10)
+    resp.raise_for_status()
+    rel = store.write_bytes(SOURCE, run_date, f"text_{doc['document_number']}.txt", resp.content, SOURCE)
+    return " ".join(re.sub(r"<[^>]+>", " ", resp.text).split()), rel
+
+
+def check_arms_sale(session, store, run_date, doc) -> None:
+    if ARMS_SALE_RE.match(doc.get("title") or "") and doc.get("raw_text_url") and "drone_in_sale" not in notes(doc):
+        text, rel = fetch_text(session, store, run_date, doc)
+        doc[TAG] = {**notes(doc), "drone_in_sale": drone_in_sale(text), "text_source": rel}
+
+
+def follow_ups(conn, session, store, run_date, start, end) -> dict[str, tuple[dict, list[str], str]]:
+    """Section 232 proclamations ("Adjusting Imports of <subject> ...") that close an investigation
+    we already track. They often never mention drones, so the keyword search misses them (P34)."""
+    found = {}
+    rows = conn.execute("SELECT document_number, title FROM regulatory_documents WHERE source = %s"
+                        " AND title ~* 'Section 232 National Security Investigation of Imports of'", (SOURCE,))
+    for num, title in rows.fetchall():
+        m = INVESTIGATION_RE.search(title or "")
+        if not m:
+            continue
+        prefix = f"Adjusting Imports of {m.group(1)}"
+        params = [("conditions[term]", f'"{prefix}"'), ("conditions[type][]", "PRESDOCU"),
+                  ("conditions[publication_date][gte]", start.isoformat()),
+                  ("conditions[publication_date][lte]", end.isoformat()), ("per_page", 100)] \
+            + [("fields[]", f) for f in FIELDS]
+        payload = get(session, params)
+        results = payload.get("results") or []
+        rel = store.write_json(SOURCE, run_date, f"followup_{num}.json", payload, SOURCE, len(results))
+        for d in results:
+            if (d.get("title") or "").lower().startswith(prefix.lower()):
+                d[TAG] = {**notes(d), "follow_up_of": num}
+                found[d["document_number"]] = (d, ["section 232 follow-up"], rel)
+    return found
 
 
 def get(session, params, pause=0.2, retries=3) -> dict:
@@ -154,7 +220,15 @@ def ingest(conn, start=None, end=None, run_date=None, run_tag=None, parent_id=No
                 if phrase not in phrases:
                     phrases.append(phrase)
 
-        kept = {n: v for n, v in matched.items() if is_relevant(v[0].get("title"), v[0].get("abstract"), v[0].get("agency_names"))}
+        for d, _, _ in matched.values():
+            check_arms_sale(session, store, run_date, d)
+        extra = follow_ups(conn, session, store, run_date, start, end)
+        details["follow_ups"] = len(extra)
+        for num, v in extra.items():
+            matched.setdefault(num, v)[0].setdefault(TAG, {}).update(v[0][TAG])
+
+        kept = {n: v for n, v in matched.items()
+                if is_relevant(v[0].get("title"), v[0].get("abstract"), v[0].get("agency_names"), v[0])}
         old_kw = dict(conn.execute("SELECT id, matched_keywords FROM regulatory_documents WHERE id = ANY(%s)",
                                    ([f"fr:{n}" for n in kept],)).fetchall())
         new = 0
