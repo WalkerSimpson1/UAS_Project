@@ -15,13 +15,13 @@
   "slug": "trade",
   "name": "Trade and export controls",
   "summary": "Export rules, the Entity List, Section 232/301 tariffs, sanctions and arms sales.",
-  "policies": 17
+  "policies": 20
  },
  {
   "slug": "foreign-bans",
   "name": "Foreign drone bans",
   "summary": "The FCC Covered List, DJI and other bans on Chinese or foreign drones and parts.",
-  "policies": 12
+  "policies": 13
  },
  {
   "slug": "other",
